@@ -59,3 +59,35 @@ test('object reads reject symlinks instead of following them outside the committ
   const io = new ObjectView(); io.add(root, root, git(root, ['rev-parse', 'HEAD']));
   assert.throws(() => io.readFileSync(path.join(root, 'linked')), /not a regular committed file/);
 });
+
+for (const field of ['path', 'source_path']) {
+  test(`committed ${field} cannot escape to another registered object tree`, t => {
+    const hub = fixture(t);
+    const member = fixture(t, {
+      'agent/vendor/hub-installer.lock': `${field} = "../${path.basename(hub.root)}/jankurai-installer.sh"\n`,
+    });
+    member.io.add(hub.root, hub.root, git(hub.root, ['rev-parse', 'HEAD']));
+    const family = { ...member.family, hub: hub.root };
+    assert.throws(() => validateVendoredTrust(family, { io: member.io }), /invalid installer path or source_path/);
+  });
+}
+
+test('committed nested installer and source paths pass in distinct object roots', t => {
+  const edits = { 'nested/install.sh': 'installer\n',
+    'agent/vendor/hub-installer.lock': 'path = "nested/install.sh"\nsource_path = "nested/install.sh"\n' };
+  const hub = fixture(t, edits), member = fixture(t, edits);
+  member.io.add(hub.root, hub.root, git(hub.root, ['rev-parse', 'HEAD']));
+  validateVendoredTrust({ ...member.family, hub: hub.root }, { io: member.io });
+});
+
+for (const field of ['path', 'source_path']) {
+  test(`committed ${field} rejects symlink blobs before comparison`, t => {
+    const { root, family } = fixture(t);
+    fs.symlinkSync('jankurai-installer.sh', path.join(root, 'linked'));
+    fs.writeFileSync(path.join(root, 'agent/vendor/hub-installer.lock'), `${field} = "linked"\n`);
+    git(root, ['add', '.']);
+    git(root, ['-c', 'user.name=fixture', '-c', 'user.email=f@example.invalid', 'commit', '-qm', 'link lock']);
+    const io = new ObjectView(); io.add(root, root, git(root, ['rev-parse', 'HEAD']));
+    assert.throws(() => validateVendoredTrust(family, { io }), /non-regular source metadata/);
+  });
+}

@@ -26,9 +26,18 @@ export class ObjectView {
   locate(file) {
     for (const [root, tree] of this.trees) {
       const relative = path.relative(root, file);
-      if (relative === '' || (!relative.startsWith('../') && !path.isAbsolute(relative))) return { ...tree, relative };
+      if (relative === '' || (!relative.startsWith('../') && !path.isAbsolute(relative))) return { ...tree, root, relative };
     }
     throw new Error(`path is outside the verified family: ${file}`);
+  }
+  assertContainedFile(root, file) {
+    const located = this.locate(file);
+    if (located.root !== path.resolve(root)) {
+      throw new Error(`path is outside its repository object root: ${file}`);
+    }
+    if (this.existsSync(file) && !this.statSync(file).isFile()) {
+      throw new Error(`not a regular committed file: ${file}`);
+    }
   }
   existsSync(file) {
     const { entries, relative } = this.locate(file);

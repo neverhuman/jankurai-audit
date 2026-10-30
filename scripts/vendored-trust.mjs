@@ -13,6 +13,22 @@ export const VENDOR_KEYS = 'agent/vendor/release-keys';
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const lockField = (text, key) => text.match(new RegExp(`^${key} = "([^"]*)"$`, 'm'))?.[1];
 
+// Validate the lock spelling before normalization can erase traversal components.
+function containedInstaller(io, root, name) {
+  if (!name || path.posix.isAbsolute(name) || path.win32.isAbsolute(name)
+      || name.includes('\\') || name.split('/').some(part => !part || part === '.' || part === '..')) {
+    throw new Error('must be a non-empty repository-relative path without traversal');
+  }
+  const file = path.join(root, name);
+  if (io.assertContainedFile) io.assertContainedFile(root, file);
+  else if (io.existsSync(file)) {
+    const relative = path.relative(io.realpathSync(root), io.realpathSync(file));
+    if (relative === '..' || relative.startsWith('../') || path.isAbsolute(relative)
+        || !io.statSync(file).isFile()) throw new Error('must be a regular file within its repository');
+  }
+  return file;
+}
+
 /** `{ repo, detail }` per present member whose vendored trust material leaves the hub's. */
 export function vendoredTrustDisagreements(family, io = fs) {
   const disagreements = [];
@@ -25,10 +41,16 @@ export function vendoredTrustDisagreements(family, io = fs) {
     const lock = io.readFileSync(lockPath, 'utf8');
     const installer = lockField(lock, 'path') ?? 'jankurai-installer.sh';
     const source = lockField(lock, 'source_path') ?? 'jankurai-installer.sh';
-    const vendoredInstaller = path.join(directory, installer);
-    if (!io.existsSync(vendoredInstaller)) add(`${installer} is missing`);
-    else if (!io.readFileSync(vendoredInstaller).equals(io.readFileSync(path.join(family.hub, source)))) {
-      add(`${installer} differs from the hub's ${source}`);
+    try {
+      const vendoredInstaller = containedInstaller(io, directory, installer);
+      const hubInstaller = containedInstaller(io, family.hub, source);
+      if (!io.existsSync(vendoredInstaller)) add(`${installer} is missing`);
+      else if (!io.existsSync(hubInstaller)) add(`hub source ${source} is missing`);
+      else if (!io.readFileSync(vendoredInstaller).equals(io.readFileSync(hubInstaller))) {
+        add(`${installer} differs from the hub's ${source}`);
+      }
+    } catch (error) {
+      add(`invalid installer path or source_path: ${error.message}`);
     }
     const keyDirectory = path.join(directory, VENDOR_KEYS);
     const keys = io.existsSync(keyDirectory) ? io.readdirSync(keyDirectory).sort() : [];

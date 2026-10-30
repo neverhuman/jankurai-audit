@@ -55,3 +55,38 @@ for (const [label, edit, message] of [
     fixture(edit, family => assert.throws(() => validateVendoredTrust(family), message));
   });
 }
+
+for (const field of ['path', 'source_path']) {
+  for (const value of ['', '/jankurai-installer.sh', '../jankurai/jankurai-installer.sh',
+    'nested/../jankurai-installer.sh', 'C:\\installer.sh']) {
+    test(`${field} rejects unsafe spelling ${JSON.stringify(value)} before reading`, () => {
+      fixture(({ member }) => {
+        const lock = LOCK().replace(new RegExp(`^${field} = .*`, 'm'), `${field} = "${value}"`);
+        fs.writeFileSync(path.join(member, 'agent/vendor/hub-installer.lock'), lock);
+      }, family => assert.throws(() => validateVendoredTrust(family), /invalid installer path or source_path/));
+    });
+  }
+  for (const directoryLink of [false, true]) {
+    test(`${field} rejects a cross-tree ${directoryLink ? 'directory' : 'file'} symlink`, () => {
+      fixture(({ member, hub }) => {
+        const owner = field === 'path' ? member : hub;
+        const other = field === 'path' ? hub : member;
+        fs.symlinkSync(directoryLink ? other : path.join(other, 'jankurai-installer.sh'), path.join(owner, 'linked'));
+        const value = directoryLink ? 'linked/jankurai-installer.sh' : 'linked';
+        fs.writeFileSync(path.join(member, 'agent/vendor/hub-installer.lock'),
+          LOCK().replace(new RegExp(`^${field} = .*`, 'm'), `${field} = "${value}"`));
+      }, family => assert.throws(() => validateVendoredTrust(family), /within its repository/));
+    });
+  }
+}
+
+test('nested same-tree installer and source paths pass', () => {
+  fixture(({ hub, member }) => {
+    for (const owner of [hub, member]) {
+      fs.mkdirSync(path.join(owner, 'nested'));
+      fs.writeFileSync(path.join(owner, 'nested/install.sh'), INSTALLER);
+    }
+    fs.writeFileSync(path.join(member, 'agent/vendor/hub-installer.lock'),
+      LOCK().replaceAll('jankurai-installer.sh', 'nested/install.sh'));
+  }, family => validateVendoredTrust(family));
+});
