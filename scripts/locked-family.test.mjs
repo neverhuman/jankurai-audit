@@ -1,12 +1,10 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Family } from './family-model.mjs';
-import { lockedMembers, composeMember } from './locked-family.mjs';
-import { pinOnMainProblem } from './pins-on-main.mjs';
+import { lockedMembers, observeMember as composeMember } from './locked-family.mjs';
 
 const hub = path.dirname(path.dirname(new URL(import.meta.url).pathname));
 const git = (dir, ...args) => {
@@ -29,7 +27,8 @@ test('every locked member is fetched from its hosted forge URL at its family.loc
 });
 
 function upstream(fn) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'locked-family-')));
+  fs.mkdirSync(path.join(hub, 'target'), { recursive: true });
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(hub, 'target', 'locked-family-test-')));
   try {
     const src = path.join(root, 'src');
     fs.mkdirSync(src);
@@ -56,19 +55,16 @@ test('a member composes at its pin with its tag and origin/main', () => {
     const dir = path.join(root, 'member');
     composeMember(dir, { url, branch: 'main', tag: `ci-${merged}`, commit: merged });
     assert.equal(git(dir, 'rev-parse', '--is-bare-repository'), 'true');
-    assert.equal(git(dir, 'rev-parse', `refs/tags/ci-${merged}^{commit}`), merged);
+    assert.equal(git(dir, 'rev-parse', `refs/snapshots/tag/${merged}^{commit}`), merged);
     assert.equal(git(dir, 'show', `${merged}:VERSION`), '1');
     assert.equal(fs.existsSync(path.join(dir, 'VERSION')), false);
-    assert.equal(pinOnMainProblem(dir, merged), null);
+
   });
 });
 
-test('a pin off main still composes, so validate-family can refuse it by name', () => {
+test('a pin off main is refused using the fetched main', () => {
   upstream(({ root, url, draft }) => {
-    const dir = path.join(root, 'member');
-    composeMember(dir, { url, branch: 'main', tag: `ci-${draft}`, commit: draft });
-    assert.equal(git(dir, 'rev-parse', `refs/tags/ci-${draft}^{commit}`), draft);
-    assert.match(pinOnMainProblem(dir, draft), /is not on origin\/main/);
+    assert.throws(() => composeMember(path.join(root, 'member'), { url, branch: 'main', tag: `ci-${draft}`, commit: draft }), /is not on origin\/main/);
   });
 });
 
@@ -89,5 +85,42 @@ test('existing evidence is retained and refused', () => {
     fs.writeFileSync(path.join(directory, 'receipt'), 'keep');
     assert.throws(() => composeMember(directory, { url, branch: 'main', tag: `ci-${merged}`, commit: merged }), /refusing to replace/);
     assert.equal(fs.readFileSync(path.join(directory, 'receipt'), 'utf8'), 'keep');
+  });
+});
+
+test('repeated runs reuse objects and refs but observe moved remote tags and main', () => {
+  upstream(({ root, url, merged, draft }) => {
+    const dir = path.join(root, 'member');
+    const member = { url, branch: 'main', tag: `ci-${merged}`, commit: merged };
+    composeMember(dir, member);
+    const refs = git(dir, 'show-ref');
+    const objects = git(dir, 'count-objects', '-v');
+    for (let i = 0; i < 4; i++) composeMember(dir, member);
+    assert.equal(git(dir, 'show-ref'), refs);
+    assert.equal(git(dir, 'count-objects', '-v'), objects);
+    const src = path.join(root, 'src');
+    git(src, 'tag', '-f', member.tag, draft);
+    assert.throws(() => composeMember(dir, member), /immutable tag.*expected/);
+    git(src, 'tag', '-f', member.tag, merged);
+    git(src, 'checkout', '--orphan', 'replacement');
+    git(src, 'commit', '-q', '-am', 'unrelated main');
+    git(src, 'branch', '-f', 'main', 'HEAD');
+    assert.throws(() => composeMember(dir, member), /is not on origin\/main/);
+    assert.equal(git(dir, 'show', `${merged}:VERSION`), '1');
+    assert.equal(git(dir, 'show', `${draft}:VERSION`), '2');
+  });
+});
+
+test('concurrent initial fetches share a store without sharing mutable refs', () => {
+  upstream(({ root, url, merged }) => {
+    const dir = path.join(root, 'shared');
+    const member = { url, branch: 'main', tag: `ci-${merged}`, commit: merged };
+    const code = `import { observeMember as composeMember } from ${JSON.stringify(new URL('./locked-family.mjs', import.meta.url).href)};
+      composeMember(process.argv[1], JSON.parse(process.argv[2]));`;
+    const result = spawnSync('bash', ['-c',
+      '"$@" & a=$!; "$@" & b=$!; wait "$a"; x=$?; wait "$b"; y=$?; test "$x" = 0 && test "$y" = 0',
+      'concurrent', process.execPath, '--input-type=module', '-e', code, dir, JSON.stringify(member)], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(git(dir, 'for-each-ref', '--format=%(refname)').split('\n').length, 2);
   });
 });

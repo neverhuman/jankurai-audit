@@ -36,11 +36,24 @@ Before a release is tagged, add `--pins-on-main`: every `family.lock` pin must
 then also be reachable from its member's `origin/main` in that checkout (fetch
 it first), so a pin to an unmerged branch tip fails even when its `ci-<sha>` tag
 exists. The required lane runs both on a fresh composition:
-`bash scripts/locked-family.sh` fetches every member into fresh bare object stores
+`bash scripts/locked-family.sh` fetches every member into reused bare object stores
 under the lane’s `target/locked-family`. It reads the committed hub and member
 trees directly, applies the same metadata, dependency, auditor-pin and vendored
 trust validators, checks each real immutable tag, and proves main ancestry.
-It creates no extra working copies and retains its object evidence and receipt.
+It creates no extra working copies. Stores under `target/locked-family/objects`
+are keyed by member and remote URL; repeated runs reuse blobs and immutable
+snapshot refs rather than copying full history. Each fetch uses private refs and
+checks that observation's actual tag object, peeled commit and main ancestry.
+Per-run `run-*` directories retain small success or failure receipts. Failed
+fetch refs and historical snapshots retain custody of unique commits; automatic
+GC is disabled during fetch. Growth is proportional to new remote objects and
+small run receipts, not fourteen full histories per invocation.
+
+No legacy evidence, snapshots or diagnostic receipts are automatically deleted.
+Before manual cleanup, follow host custody rules: inspect status, stashes,
+local-only commits and remote tags, inspect receipts, and bundle and verify any
+unique commits before removing their only store. Interrupted initialization may
+leave an empty `.init-*` store; inspect it by the same rules before cleanup.
 The hub also accepts registered Git worktrees under its own `.agent/worktrees/`;
 foreign gitfiles and symlinked checkout paths are refused.
 

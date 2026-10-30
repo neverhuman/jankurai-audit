@@ -2,6 +2,7 @@
 // object stores have no working copies; all evidence stays in the lane target/.
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import TOML from '@iarna/toml';
 import { Family } from './family-model.mjs';
@@ -9,7 +10,6 @@ import { ObjectView, objectGit as git } from './family-object-view.mjs';
 import { validateAuditorPin } from './auditor-pin.mjs';
 import { validateVendoredTrust } from './vendored-trust.mjs';
 import { validateTree } from './family-tree-validation.mjs';
-import { pinOnMainProblem } from './pins-on-main.mjs';
 
 export function lockedMembers(family) {
   return family.components().map(repo => {
@@ -19,20 +19,62 @@ export function lockedMembers(family) {
   });
 }
 
-// Fetch the real immutable tag, never manufacture a tag from the lock's claim.
-export function composeMember(directory, { url, branch, tag, commit }) {
-  if (fs.existsSync(directory)) throw new Error(`refusing to replace existing object evidence: ${directory}`);
-  fs.mkdirSync(directory, { recursive: true });
-  git(directory, ['init', '-q', '--bare']);
-  git(directory, ['remote', 'add', 'origin', url]);
-  git(directory, ['fetch', '-q', '--no-tags', 'origin',
-    `refs/heads/${branch}:refs/remotes/origin/${branch}`, `refs/tags/${tag}:refs/tags/${tag}`]);
-  const resolved = git(directory, ['rev-parse', `refs/tags/${tag}^{commit}`]);
+// Stores are append-only custody: never gc/prune old objects or remove old run
+// directories here. Repeated observations share objects and snapshot refs.
+export function observeMember(directory, { url, branch, tag, commit }) {
+  for (let current = path.resolve(directory);; current = path.dirname(current)) {
+    if (fs.existsSync(current) && fs.lstatSync(current).isSymbolicLink()) throw new Error(`symlink object store: ${current}`);
+    if (path.dirname(current) === current) break;
+  }
+  fs.mkdirSync(path.dirname(directory), { recursive: true });
+  for (const ref of [`refs/heads/${branch}`, `refs/tags/${tag}`]) git(path.dirname(directory), ['check-ref-format', ref]);
+  if (!/^[a-f0-9]{40}$/.test(commit)) throw new Error('expected an exact locked commit');
+  fs.mkdirSync(path.dirname(directory), { recursive: true });
+  if (!fs.existsSync(directory)) {
+    const staging = fs.mkdtempSync(`${directory}.init-`);
+    git(staging, ['init', '-q', '--bare']);
+    try { fs.renameSync(staging, directory); }
+    catch (error) {
+      // Only our freshly initialized, never fetched empty store is disposable.
+      if (!['EEXIST', 'ENOTEMPTY'].includes(error.code)) throw error;
+      fs.rmSync(staging, { recursive: true });
+    }
+  }
+  if (fs.lstatSync(directory).isSymbolicLink() || !fs.existsSync(path.join(directory, 'HEAD')) || git(directory, ['rev-parse', '--is-bare-repository']) !== 'true') {
+    throw new Error(`refusing to replace existing object evidence: ${directory}`);
+  }
+  const observation = `refs/observations/${randomUUID()}`;
+  // Private refs and no FETCH_HEAD: concurrent runs cannot replace our proof.
+  // Failed observations remain reachable for diagnosis, including tag mismatch.
+  git(directory, ['fetch', '--no-auto-maintenance', '-q', '--no-tags', '--no-write-fetch-head', url,
+    `refs/heads/${branch}:${observation}/main`, `refs/tags/${tag}:${observation}/tag`]);
+  const tagObject = git(directory, ['rev-parse', `${observation}/tag`]);
+  const resolved = git(directory, ['rev-parse', `${observation}/tag^{commit}`]);
+  const main = git(directory, ['rev-parse', `${observation}/main`]);
+  // Coalesce identical observations; retain annotated tag identity as well as
+  // its peeled commit. These content-addressed refs never change their value.
+  for (const [kind, oid] of [['tag', tagObject], ['main', main]]) {
+    git(directory, ['update-ref', `refs/snapshots/${kind}/${oid}`, oid]);
+  }
+  git(directory, ['update-ref', '-d', `${observation}/main`, main]);
+  git(directory, ['update-ref', '-d', `${observation}/tag`, tagObject]);
   if (resolved !== commit) throw new Error(`immutable tag ${tag} resolves to ${resolved}, expected ${commit}`);
-  return { directory, commit, main: git(directory, ['rev-parse', `refs/remotes/origin/${branch}`]) };
+  if (git(directory, ['merge-base', '--is-ancestor', commit, main], { allowFailure: true }) === null) {
+    throw new Error(`pin ${commit} is not on origin/${branch} (${main})`);
+  }
+  return { directory, commit, main, tagObject };
 }
 
-export function composeLockedFamily(hub, work) {
+// Release exports own a fresh store and retain their existing named-ref API.
+export function composeMember(directory, member) {
+  if (fs.existsSync(directory)) throw new Error(`refusing to replace existing object evidence: ${directory}`);
+  const fetched = observeMember(directory, member);
+  git(directory, ['update-ref', `refs/tags/${member.tag}`, fetched.tagObject]);
+  git(directory, ['update-ref', `refs/remotes/origin/${member.branch}`, fetched.main]);
+  return fetched;
+}
+
+export function composeLockedFamily(hub, work, stores = path.join(path.dirname(work), 'objects')) {
   if (fs.existsSync(work)) throw new Error(`refusing to replace existing evidence: ${work}`);
   fs.mkdirSync(work, { recursive: true });
   const head = git(hub, ['rev-parse', 'HEAD']);
@@ -48,11 +90,10 @@ export function composeLockedFamily(hub, work) {
   family.existing = repo => io.trees.has(family.path(repo));
   const evidence = [];
   for (const member of lockedMembers(family)) {
-    const fetched = composeMember(path.join(work, `${member.name}.git`), member);
-    const problem = pinOnMainProblem(fetched.directory, member.commit);
-    if (problem) throw new Error(`${member.name}: ${problem}`);
+    const fetched = observeMember(path.join(stores, `${member.name}-${createHash('sha256').update(member.url).digest('hex')}.git`), member);
     io.add(path.join(family.root, member.path), fetched.directory, member.commit);
     evidence.push({ ...member, ...fetched });
+    fs.writeFileSync(path.join(work, 'observed.json'), JSON.stringify({ hub: head, members: evidence }, null, 2) + '\n');
   }
   return { head, family, io, evidence };
 }
@@ -71,16 +112,19 @@ export function validateLockedFamily({ family, io }) {
   }
 }
 
-if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const hub = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+  let work;
   try {
     const parent = path.join(hub, 'target', 'locked-family');
     fs.mkdirSync(parent, { recursive: true });
     // Reserve a new evidence name without deleting any earlier checkout/report.
-    const work = path.join(parent, `${Date.now()}-${process.pid}`);
+    work = path.join(parent, `run-${randomUUID()}`);
     const result = composeLockedFamily(hub, work);
     validateLockedFamily(result);
     fs.writeFileSync(path.join(work, 'verified.json'), JSON.stringify({ hub: result.head, members: result.evidence }, null, 2) + '\n');
     console.log(`locked-family: immutable tags, main ancestry, metadata and trust verified for hub ${result.head}`);
-  } catch (error) { console.error(`locked-family: ${error.message}`); process.exitCode = 1; }
+  } catch (error) {
+    if (work && fs.existsSync(work)) fs.writeFileSync(path.join(work, 'failed.json'), JSON.stringify({ error: error.message }) + '\n');
+    console.error(`locked-family: ${error.message}`); process.exitCode = 1; }
 }
