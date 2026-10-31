@@ -18,8 +18,11 @@ audit.
    audit JSON `findings[]` written to `.jankurai/repo-score.json`).
 2. Add an entry to the relevant `agent/*.toml` manifest. Scan exclusions belong
    in the `[scan]` block of [`agent/audit-policy.toml`](../agent/audit-policy.toml);
-   generated-zone declarations belong in
-   [`agent/generated-zones.toml`](../agent/generated-zones.toml).
+   committed generated-artifact declarations belong in
+   [`agent/generated-zones.toml`](../agent/generated-zones.toml). The hub currently
+   ships no generated trees; its optional `target/` and `.fusion/` directories
+   are local output, not required source artifacts. Do not declare an absent
+   local workspace as a committed artifact to obtain an audit exclusion.
 3. Every exception entry MUST carry:
    - `owner` — the team or person accountable.
    - `classification` — e.g. `generated`, `transient`, `vendor`.

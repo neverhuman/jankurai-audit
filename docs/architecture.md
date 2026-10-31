@@ -39,14 +39,14 @@ not applicable here. The prose boundary companion is
 
 ## Generated zones
 
-The hub never hand-edits generated output. The generated trees are `target/`
-(local audit/CI state) and `.fusion/` (the fused workspace produced by
-`scripts/fuse.sh`), both declared in
-[`agent/generated-zones.toml`](../agent/generated-zones.toml) and ignored by
-git.
+The hub never hand-edits generated output. `target/` (local audit/CI state)
+and `.fusion/` (the workspace produced by `scripts/fuse.sh`) are transient,
+gitignored trees, absent from a clean source checkout. Regenerate them with
+their owning commands. There are currently no committed generated trees;
+[`agent/generated-zones.toml`](../agent/generated-zones.toml) records that fact.
 
 ## Ownership and proof
 
 Agents should prefer [`agent/owner-map.json`](../agent/owner-map.json) and
 [`agent/test-map.json`](../agent/test-map.json) for changes, then route to the
-smallest proof lane: `just fast` (which runs `bash scripts/validate-family.sh`).
+smallest proof lane: `just fast` (family validation and the hub tests).

@@ -49,9 +49,9 @@ check:
 # Verify is an alias of check for agents that look for a `verify` lane.
 verify: check
 
-# Run the hub validation suite (alias of the fast lane).
+# Run both family validation and the hub test suite.
 test:
-    npm test
+    bash scripts/ci-local.sh fast
 
 # Narrow iteration for a named test; required still runs the complete suite.
 test-name pattern:
